@@ -66,6 +66,43 @@ Treat Chinese character changes, barcode changes, legal copy changes, and numeri
 
 ${RESPONSE_FORMAT}`;
 
+const TEXT_EXTRACTION_FORMAT = `Respond ONLY with valid JSON in this exact format, no markdown fences, no preamble:
+{
+  "versionLabel": "A or B",
+  "blocks": [
+    {
+      "text": "exact extracted text",
+      "normalizedText": "same text normalized for comparison",
+      "type": "barcode|nutrition|legal|ingredients|warning|headline|body|table|other",
+      "location": {"x": number, "y": number, "width": number, "height": number}
+    }
+  ]
+}`;
+
+const TEXT_EXTRACTION_PROMPT = `You are extracting packaging text from one uploaded artwork.
+
+Instructions:
+- Read as much visible text as possible from the pack.
+- Pay extra attention to Chinese characters, numbers, punctuation, barcode digits, nutrition tables, ingredient lists, warnings, dates, percentages, weights, legal copy, and certification text.
+- Preserve exact text when possible.
+- If a line is partly unclear, still extract your best reading.
+- Break the result into small text blocks with approximate locations using 0-100 percentages.
+- normalizedText should be a comparison-friendly version of the text with repeated spaces removed, but keep important characters and numbers.
+
+${TEXT_EXTRACTION_FORMAT}`;
+
+const EXTRACTED_TEXT_COMPARISON_PROMPT = `You are comparing two OCR-style text extraction outputs from packaging artwork Version A and Version B.
+
+Your job:
+- Find meaningful text differences between Version A and Version B.
+- Focus especially on Chinese characters, barcode digits, nutrition numbers, legal copy, ingredients, warnings, dates, punctuation, and single-character changes.
+- Treat Chinese character changes, barcode changes, legal copy changes, and numeric changes as HIGH severity.
+- Use the block locations provided in the OCR data for locationA and locationB.
+- If one side has a matching block but changed text, compare them directly.
+- If a block exists on one side but not the other, mark it as missing/added.
+
+${RESPONSE_FORMAT}`;
+
 function parseDataUrl(dataUrl) {
   const match = /^data:(.+);base64,(.+)$/.exec(dataUrl || "");
   if (!match) {
@@ -149,6 +186,21 @@ function createComparisonContent(parsedA, parsedB, prompt, diffHintsText) {
   ];
 }
 
+function createSingleImageContent(parsedImage, prompt, versionLabel) {
+  return [
+    { type: "text", text: `VERSION ${versionLabel}:` },
+    {
+      type: blockType(parsedImage.mediaType),
+      source: {
+        type: "base64",
+        media_type: parsedImage.mediaType,
+        data: parsedImage.data
+      }
+    },
+    { type: "text", text: `${prompt}\nVersion label: ${versionLabel}` }
+  ];
+}
+
 async function callAnthropicComparison(
   parsedA,
   parsedB,
@@ -189,6 +241,111 @@ async function callAnthropicComparison(
       extractAnthropicError(data?.error) ||
       rawText ||
       "The AI comparison request failed.";
+    throw new Error(message);
+  }
+
+  const text = (data?.content || [])
+    .filter((block) => block.type === "text")
+    .map((block) => block.text)
+    .join("\n")
+    .replace(/```json|```/g, "")
+    .trim();
+
+  return JSON.parse(text);
+}
+
+async function callAnthropicSingleImage(parsedImage, prompt, versionLabel, maxTokens = 1800) {
+  const anthropicResponse = await fetch(ANTHROPIC_URL, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-api-key": process.env.ANTHROPIC_API_KEY,
+      "anthropic-version": "2023-06-01"
+    },
+    body: JSON.stringify({
+      model: "claude-sonnet-4-20250514",
+      max_tokens: maxTokens,
+      messages: [
+        {
+          role: "user",
+          content: createSingleImageContent(parsedImage, prompt, versionLabel)
+        }
+      ]
+    })
+  });
+
+  const rawText = await anthropicResponse.text();
+  let data = null;
+
+  try {
+    data = rawText ? JSON.parse(rawText) : null;
+  } catch {
+    data = null;
+  }
+
+  if (!anthropicResponse.ok || data?.error) {
+    const message =
+      extractAnthropicError(data?.error) ||
+      rawText ||
+      "The AI text extraction request failed.";
+    throw new Error(message);
+  }
+
+  const text = (data?.content || [])
+    .filter((block) => block.type === "text")
+    .map((block) => block.text)
+    .join("\n")
+    .replace(/```json|```/g, "")
+    .trim();
+
+  return JSON.parse(text);
+}
+
+async function compareExtractedText(extractionA, extractionB) {
+  const anthropicResponse = await fetch(ANTHROPIC_URL, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-api-key": process.env.ANTHROPIC_API_KEY,
+      "anthropic-version": "2023-06-01"
+    },
+    body: JSON.stringify({
+      model: "claude-sonnet-4-20250514",
+      max_tokens: 1800,
+      messages: [
+        {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text: `${EXTRACTED_TEXT_COMPARISON_PROMPT}
+
+Version A extracted blocks:
+${JSON.stringify(extractionA)}
+
+Version B extracted blocks:
+${JSON.stringify(extractionB)}`
+            }
+          ]
+        }
+      ]
+    })
+  });
+
+  const rawText = await anthropicResponse.text();
+  let data = null;
+
+  try {
+    data = rawText ? JSON.parse(rawText) : null;
+  } catch {
+    data = null;
+  }
+
+  if (!anthropicResponse.ok || data?.error) {
+    const message =
+      extractAnthropicError(data?.error) ||
+      rawText ||
+      "The AI text comparison request failed.";
     throw new Error(message);
   }
 
@@ -283,7 +440,7 @@ export async function POST(request) {
     validateMediaType(parsedB.mediaType);
     const diffHintsText = formatDiffHints(diffHints);
 
-    const [generalResult, textResult] = await Promise.all([
+    const [generalResult, textResult, extractionA, extractionB] = await Promise.all([
       callAnthropicComparison(
         parsedA,
         parsedB,
@@ -297,10 +454,16 @@ export async function POST(request) {
         TEXT_COMPARISON_PROMPT,
         diffHintsText,
         1800
-      )
+      ),
+      callAnthropicSingleImage(parsedA, TEXT_EXTRACTION_PROMPT, "A", 2200),
+      callAnthropicSingleImage(parsedB, TEXT_EXTRACTION_PROMPT, "B", 2200)
     ]);
 
-    return Response.json(mergeResults(generalResult, textResult));
+    const extractedTextResult = await compareExtractedText(extractionA, extractionB);
+
+    return Response.json(
+      mergeResults(generalResult, textResult, extractedTextResult)
+    );
   } catch (error) {
     return Response.json(
       {
