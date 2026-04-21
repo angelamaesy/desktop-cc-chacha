@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   AlertCircle,
   CheckCircle2,
@@ -14,6 +14,8 @@ import {
 
 const HISTORY_KEY = "chacha:qc-history";
 const MAX_TOTAL_UPLOAD_BYTES = 3 * 1024 * 1024;
+const MAX_IMAGE_DIMENSION = 1800;
+const TARGET_IMAGE_BYTES = 1.2 * 1024 * 1024;
 
 function readHistory() {
   if (typeof window === "undefined") return [];
@@ -93,6 +95,93 @@ async function fileToDataUrl(file) {
   });
 }
 
+async function loadImageElement(file) {
+  const dataUrl = await fileToDataUrl(file);
+
+  return await new Promise((resolve, reject) => {
+    const image = new Image();
+    image.onload = () => resolve(image);
+    image.onerror = () => reject(new Error("Could not read the uploaded image."));
+    image.src = dataUrl;
+  });
+}
+
+function scaledDimensions(width, height, maxDimension) {
+  const largestSide = Math.max(width, height);
+
+  if (largestSide <= maxDimension) {
+    return { width, height };
+  }
+
+  const scale = maxDimension / largestSide;
+  return {
+    width: Math.max(1, Math.round(width * scale)),
+    height: Math.max(1, Math.round(height * scale))
+  };
+}
+
+async function canvasToFile(canvas, name, type, quality) {
+  const blob = await new Promise((resolve) => {
+    canvas.toBlob(resolve, type, quality);
+  });
+
+  if (!blob) {
+    throw new Error("Could not prepare the uploaded image.");
+  }
+
+  return new File([blob], name, { type, lastModified: Date.now() });
+}
+
+async function compressImageIfNeeded(file) {
+  if (!file.type.startsWith("image/")) {
+    return file;
+  }
+
+  const image = await loadImageElement(file);
+  const { width, height } = scaledDimensions(
+    image.width,
+    image.height,
+    MAX_IMAGE_DIMENSION
+  );
+
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+
+  const context = canvas.getContext("2d");
+  if (!context) {
+    throw new Error("Could not prepare the uploaded image.");
+  }
+
+  context.drawImage(image, 0, 0, width, height);
+
+  if (file.size <= TARGET_IMAGE_BYTES && width === image.width && height === image.height) {
+    return file;
+  }
+
+  const outputType = "image/jpeg";
+  const baseName = file.name.replace(/\.[^.]+$/, "");
+  let quality = 0.9;
+  let compressedFile = await canvasToFile(
+    canvas,
+    `${baseName || "upload"}.jpg`,
+    outputType,
+    quality
+  );
+
+  while (compressedFile.size > TARGET_IMAGE_BYTES && quality > 0.45) {
+    quality -= 0.1;
+    compressedFile = await canvasToFile(
+      canvas,
+      `${baseName || "upload"}.jpg`,
+      outputType,
+      quality
+    );
+  }
+
+  return compressedFile.size < file.size ? compressedFile : file;
+}
+
 export default function PackagingQC() {
   const [view, setView] = useState("compare");
   const [fileA, setFileA] = useState(null);
@@ -115,13 +204,14 @@ export default function PackagingQC() {
   const handleFileUpload = async (file, slot) => {
     if (!file) return;
 
-    const dataUrl = await fileToDataUrl(file);
+    const preparedFile = await compressImageIfNeeded(file);
+    const dataUrl = await fileToDataUrl(preparedFile);
 
     if (slot === "A") {
-      setFileA(file);
+      setFileA(preparedFile);
       setImageAUrl(dataUrl);
     } else {
-      setFileB(file);
+      setFileB(preparedFile);
       setImageBUrl(dataUrl);
     }
 
