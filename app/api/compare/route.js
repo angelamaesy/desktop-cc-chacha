@@ -1,4 +1,10 @@
 const ANTHROPIC_URL = "https://api.anthropic.com/v1/messages";
+const SUPPORTED_IMAGE_TYPES = new Set([
+  "image/jpeg",
+  "image/png",
+  "image/gif",
+  "image/webp"
+]);
 
 const COMPARISON_PROMPT = `You are a packaging design quality checker for a retail agency. Compare VERSION A (first file) and VERSION B (second file) of the same packaging artwork. Identify ALL differences between them across these categories:
 
@@ -42,6 +48,33 @@ function blockType(mediaType) {
   return mediaType.startsWith("image/") ? "image" : "document";
 }
 
+function validateMediaType(mediaType) {
+  if (SUPPORTED_IMAGE_TYPES.has(mediaType) || mediaType === "application/pdf") {
+    return;
+  }
+
+  if (mediaType.startsWith("image/")) {
+    throw new Error(
+      "Unsupported image type. Please upload a PNG, JPG, GIF, or WEBP file."
+    );
+  }
+
+  throw new Error("Unsupported file type. Please upload an image or PDF file.");
+}
+
+function extractAnthropicError(error) {
+  if (!error) return null;
+  if (typeof error === "string") return error;
+  if (typeof error.message === "string") return error.message;
+  if (typeof error.type === "string") return `Anthropic error: ${error.type}`;
+
+  try {
+    return JSON.stringify(error);
+  } catch {
+    return String(error);
+  }
+}
+
 export async function POST(request) {
   if (!process.env.ANTHROPIC_API_KEY) {
     return Response.json(
@@ -63,6 +96,8 @@ export async function POST(request) {
 
     const parsedA = parseDataUrl(versionA.dataUrl);
     const parsedB = parseDataUrl(versionB.dataUrl);
+    validateMediaType(parsedA.mediaType);
+    validateMediaType(parsedB.mediaType);
 
     const anthropicResponse = await fetch(ANTHROPIC_URL, {
       method: "POST",
@@ -103,12 +138,19 @@ export async function POST(request) {
       })
     });
 
-    const data = await anthropicResponse.json();
+    const rawText = await anthropicResponse.text();
+    let data = null;
+
+    try {
+      data = rawText ? JSON.parse(rawText) : null;
+    } catch {
+      data = null;
+    }
 
     if (!anthropicResponse.ok || data.error) {
       const message =
-        data?.error?.message ||
-        data?.error ||
+        extractAnthropicError(data?.error) ||
+        rawText ||
         "The AI comparison request failed.";
       return Response.json({ error: message }, { status: anthropicResponse.status || 500 });
     }

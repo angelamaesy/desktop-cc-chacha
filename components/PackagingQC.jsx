@@ -190,7 +190,7 @@ export default function PackagingQC() {
       setHistory(nextHistory);
     } catch (analysisError) {
       setError(
-        `Analysis failed: ${analysisError.message}. If you're testing locally, check that your API key is set and try smaller files if needed.`
+        `Analysis failed: ${analysisError.message}. If this keeps happening, try PNG or JPG files and smaller uploads.`
       );
     } finally {
       setAnalyzing(false);
