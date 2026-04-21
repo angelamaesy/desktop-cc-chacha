@@ -6,13 +6,27 @@ const SUPPORTED_IMAGE_TYPES = new Set([
   "image/webp"
 ]);
 
-const COMPARISON_PROMPT = `You are a packaging design quality checker for a retail agency. Compare VERSION A (first file) and VERSION B (second file) of the same packaging artwork. Identify ALL differences between them across these categories:
+const RESPONSE_FORMAT = `Respond ONLY with valid JSON in this exact format, no markdown fences, no preamble:
+{
+  "summary": "one-sentence summary of overall changes",
+  "totalChanges": number,
+  "changes": [ {category, description, severity, locationA, locationB, oldValue, newValue}, ... ]
+}
+
+If the two files appear identical, return {"summary": "No changes detected", "totalChanges": 0, "changes": []}.`;
+
+const GENERAL_COMPARISON_PROMPT = `You are a packaging design quality checker for a retail agency. Compare VERSION A (first file) and VERSION B (second file) of the same packaging artwork. Identify ALL differences between them across these categories:
 
 1. TEXT: copy changes, nutrition numbers, legal text, ingredient lists, barcodes, any typography content
 2. MISSING/ADDED: elements present in one version but not the other (logos, icons, certifications, badges)
 3. POSITION/LAYOUT: elements that have moved or shifted
 4. COLOR: any color differences in backgrounds, text, or graphics
 5. FONT: differences in font family, weight, size, or style
+
+Barcode check is mandatory:
+- Carefully inspect both the barcode bars and the printed barcode digits underneath.
+- If the barcode graphic changes, the digits change, or one barcode is missing, report it even if it is a small visual difference.
+- Barcode, nutrition, legal, and numeric changes should be treated as HIGH severity.
 
 For each difference, provide:
 - category (one of: TEXT, MISSING_ADDED, POSITION, COLOR, FONT)
@@ -23,14 +37,34 @@ For each difference, provide:
 - oldValue: the value in A (or "not present")
 - newValue: the value in B (or "not present")
 
-Respond ONLY with valid JSON in this exact format, no markdown fences, no preamble:
-{
-  "summary": "one-sentence summary of overall changes",
-  "totalChanges": number,
-  "changes": [ {category, description, severity, locationA, locationB, oldValue, newValue}, ... ]
-}
+${RESPONSE_FORMAT}`;
 
-If the two files appear identical, return {"summary": "No changes detected", "totalChanges": 0, "changes": []}.`;
+const TEXT_COMPARISON_PROMPT = `You are doing a second, text-critical packaging review. Focus on tiny text and culturally important text that the first pass may miss.
+
+Mandatory checks:
+- Chinese characters and any non-Latin text
+- barcode digits and barcode graphic changes
+- nutrition tables, weights, percentages, dates, batch codes, and all numbers
+- ingredients, legal copy, warnings, certifications, and symbols
+- punctuation, spacing, and single-character differences
+
+Be conservative and report any likely text difference, even if small.
+If text appears partially blurry or hard to read, use your best effort and report probable differences.
+
+Only report real differences you can see between Version A and Version B.
+
+For each difference, provide:
+- category (use TEXT unless the item is clearly missing, added, moved, or recolored)
+- description
+- severity
+- locationA
+- locationB
+- oldValue
+- newValue
+
+Treat Chinese character changes, barcode changes, legal copy changes, and numeric changes as HIGH severity.
+
+${RESPONSE_FORMAT}`;
 
 function parseDataUrl(dataUrl) {
   const match = /^data:(.+);base64,(.+)$/.exec(dataUrl || "");
@@ -75,6 +109,155 @@ function extractAnthropicError(error) {
   }
 }
 
+function formatDiffHints(diffHints) {
+  if (!Array.isArray(diffHints) || diffHints.length === 0) {
+    return "";
+  }
+
+  const lines = diffHints.map((hint, index) => {
+    const x2 = Math.min(100, Number(hint.x) + Number(hint.width));
+    const y2 = Math.min(100, Number(hint.y) + Number(hint.height));
+    return `- Zone ${index + 1}: x ${hint.x}-${x2}, y ${hint.y}-${y2}, intensity ${hint.intensity}`;
+  });
+
+  return `Machine diff hints from a direct image comparison found likely changed zones. Inspect these carefully in both versions, but also check the whole pack:
+${lines.join("\n")}`;
+}
+
+function createComparisonContent(parsedA, parsedB, prompt, diffHintsText) {
+  return [
+    { type: "text", text: "VERSION A:" },
+    {
+      type: blockType(parsedA.mediaType),
+      source: {
+        type: "base64",
+        media_type: parsedA.mediaType,
+        data: parsedA.data
+      }
+    },
+    { type: "text", text: "VERSION B:" },
+    {
+      type: blockType(parsedB.mediaType),
+      source: {
+        type: "base64",
+        media_type: parsedB.mediaType,
+        data: parsedB.data
+      }
+    },
+    ...(diffHintsText ? [{ type: "text", text: diffHintsText }] : []),
+    { type: "text", text: prompt }
+  ];
+}
+
+async function callAnthropicComparison(
+  parsedA,
+  parsedB,
+  prompt,
+  diffHintsText,
+  maxTokens = 1400
+) {
+  const anthropicResponse = await fetch(ANTHROPIC_URL, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-api-key": process.env.ANTHROPIC_API_KEY,
+      "anthropic-version": "2023-06-01"
+    },
+    body: JSON.stringify({
+      model: "claude-sonnet-4-20250514",
+      max_tokens: maxTokens,
+      messages: [
+        {
+          role: "user",
+          content: createComparisonContent(parsedA, parsedB, prompt, diffHintsText)
+        }
+      ]
+    })
+  });
+
+  const rawText = await anthropicResponse.text();
+  let data = null;
+
+  try {
+    data = rawText ? JSON.parse(rawText) : null;
+  } catch {
+    data = null;
+  }
+
+  if (!anthropicResponse.ok || data?.error) {
+    const message =
+      extractAnthropicError(data?.error) ||
+      rawText ||
+      "The AI comparison request failed.";
+    throw new Error(message);
+  }
+
+  const text = (data?.content || [])
+    .filter((block) => block.type === "text")
+    .map((block) => block.text)
+    .join("\n")
+    .replace(/```json|```/g, "")
+    .trim();
+
+  return JSON.parse(text);
+}
+
+function locationKey(location) {
+  if (!location) return "none";
+  return [location.x, location.y, location.width, location.height]
+    .map((value) => (typeof value === "number" ? value : ""))
+    .join(":");
+}
+
+function normalizeChange(change) {
+  return {
+    category: change?.category || "TEXT",
+    description: change?.description || "Difference detected",
+    severity: change?.severity || "MEDIUM",
+    locationA: change?.locationA ?? null,
+    locationB: change?.locationB ?? null,
+    oldValue: change?.oldValue ?? "",
+    newValue: change?.newValue ?? ""
+  };
+}
+
+function mergeResults(...results) {
+  const seen = new Set();
+  const changes = [];
+
+  for (const result of results) {
+    for (const rawChange of result?.changes || []) {
+      const change = normalizeChange(rawChange);
+      const key = [
+        change.category,
+        change.description.toLowerCase(),
+        String(change.oldValue).toLowerCase(),
+        String(change.newValue).toLowerCase(),
+        locationKey(change.locationA),
+        locationKey(change.locationB)
+      ].join("|");
+
+      if (!seen.has(key)) {
+        seen.add(key);
+        changes.push(change);
+      }
+    }
+  }
+
+  const summary =
+    results
+      .map((result) => result?.summary)
+      .filter(Boolean)
+      .join(" ")
+      .trim() || "Comparison complete.";
+
+  return {
+    summary,
+    totalChanges: changes.length,
+    changes
+  };
+}
+
 export async function POST(request) {
   if (!process.env.ANTHROPIC_API_KEY) {
     return Response.json(
@@ -85,7 +268,7 @@ export async function POST(request) {
 
   try {
     const body = await request.json();
-    const { versionA, versionB } = body ?? {};
+    const { versionA, versionB, diffHints } = body ?? {};
 
     if (!versionA?.dataUrl || !versionB?.dataUrl) {
       return Response.json(
@@ -98,72 +281,26 @@ export async function POST(request) {
     const parsedB = parseDataUrl(versionB.dataUrl);
     validateMediaType(parsedA.mediaType);
     validateMediaType(parsedB.mediaType);
+    const diffHintsText = formatDiffHints(diffHints);
 
-    const anthropicResponse = await fetch(ANTHROPIC_URL, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-api-key": process.env.ANTHROPIC_API_KEY,
-        "anthropic-version": "2023-06-01"
-      },
-      body: JSON.stringify({
-        model: "claude-sonnet-4-20250514",
-        max_tokens: 1400,
-        messages: [
-          {
-            role: "user",
-            content: [
-              { type: "text", text: "VERSION A:" },
-              {
-                type: blockType(parsedA.mediaType),
-                source: {
-                  type: "base64",
-                  media_type: parsedA.mediaType,
-                  data: parsedA.data
-                }
-              },
-              { type: "text", text: "VERSION B:" },
-              {
-                type: blockType(parsedB.mediaType),
-                source: {
-                  type: "base64",
-                  media_type: parsedB.mediaType,
-                  data: parsedB.data
-                }
-              },
-              { type: "text", text: COMPARISON_PROMPT }
-            ]
-          }
-        ]
-      })
-    });
+    const [generalResult, textResult] = await Promise.all([
+      callAnthropicComparison(
+        parsedA,
+        parsedB,
+        GENERAL_COMPARISON_PROMPT,
+        diffHintsText,
+        1400
+      ),
+      callAnthropicComparison(
+        parsedA,
+        parsedB,
+        TEXT_COMPARISON_PROMPT,
+        diffHintsText,
+        1800
+      )
+    ]);
 
-    const rawText = await anthropicResponse.text();
-    let data = null;
-
-    try {
-      data = rawText ? JSON.parse(rawText) : null;
-    } catch {
-      data = null;
-    }
-
-    if (!anthropicResponse.ok || data.error) {
-      const message =
-        extractAnthropicError(data?.error) ||
-        rawText ||
-        "The AI comparison request failed.";
-      return Response.json({ error: message }, { status: anthropicResponse.status || 500 });
-    }
-
-    const text = (data.content || [])
-      .filter((block) => block.type === "text")
-      .map((block) => block.text)
-      .join("\n")
-      .replace(/```json|```/g, "")
-      .trim();
-
-    const parsed = JSON.parse(text);
-    return Response.json(parsed);
+    return Response.json(mergeResults(generalResult, textResult));
   } catch (error) {
     return Response.json(
       {

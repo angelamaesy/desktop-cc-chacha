@@ -14,8 +14,11 @@ import {
 
 const HISTORY_KEY = "chacha:qc-history";
 const MAX_TOTAL_UPLOAD_BYTES = 3 * 1024 * 1024;
-const MAX_IMAGE_DIMENSION = 1800;
-const TARGET_IMAGE_BYTES = 1.2 * 1024 * 1024;
+const MAX_IMAGE_DIMENSION = 2200;
+const TARGET_IMAGE_BYTES = 1.4 * 1024 * 1024;
+const DIFF_SAMPLE_MAX_DIMENSION = 900;
+const DIFF_GRID_SIZE = 24;
+const DIFF_BLOCK_THRESHOLD = 28;
 
 function readHistory() {
   if (typeof window === "undefined") return [];
@@ -106,6 +109,15 @@ async function loadImageElement(file) {
   });
 }
 
+async function loadImageFromUrl(dataUrl) {
+  return await new Promise((resolve, reject) => {
+    const image = new Image();
+    image.onload = () => resolve(image);
+    image.onerror = () => reject(new Error("Could not read the uploaded image."));
+    image.src = dataUrl;
+  });
+}
+
 function scaledDimensions(width, height, maxDimension) {
   const largestSide = Math.max(width, height);
 
@@ -118,6 +130,154 @@ function scaledDimensions(width, height, maxDimension) {
     width: Math.max(1, Math.round(width * scale)),
     height: Math.max(1, Math.round(height * scale))
   };
+}
+
+function averageColorDifference(dataA, dataB, width, x0, y0, x1, y1) {
+  let total = 0;
+  let count = 0;
+
+  for (let y = y0; y < y1; y += 1) {
+    for (let x = x0; x < x1; x += 1) {
+      const index = (y * width + x) * 4;
+      total += Math.abs(dataA[index] - dataB[index]);
+      total += Math.abs(dataA[index + 1] - dataB[index + 1]);
+      total += Math.abs(dataA[index + 2] - dataB[index + 2]);
+      count += 3;
+    }
+  }
+
+  return count > 0 ? total / count : 0;
+}
+
+function mergeAdjacentDiffBlocks(blocks) {
+  const visited = new Set();
+  const regions = [];
+  const keyFor = (block) => `${block.row}:${block.col}`;
+  const blockMap = new Map(blocks.map((block) => [keyFor(block), block]));
+
+  for (const block of blocks) {
+    const blockKey = keyFor(block);
+    if (visited.has(blockKey)) continue;
+
+    const stack = [block];
+    visited.add(blockKey);
+
+    let minRow = block.row;
+    let maxRow = block.row;
+    let minCol = block.col;
+    let maxCol = block.col;
+    let maxDiff = block.diff;
+
+    while (stack.length > 0) {
+      const current = stack.pop();
+      minRow = Math.min(minRow, current.row);
+      maxRow = Math.max(maxRow, current.row);
+      minCol = Math.min(minCol, current.col);
+      maxCol = Math.max(maxCol, current.col);
+      maxDiff = Math.max(maxDiff, current.diff);
+
+      const neighbors = [
+        [current.row - 1, current.col],
+        [current.row + 1, current.col],
+        [current.row, current.col - 1],
+        [current.row, current.col + 1]
+      ];
+
+      for (const [row, col] of neighbors) {
+        const neighborKey = `${row}:${col}`;
+        const neighbor = blockMap.get(neighborKey);
+        if (neighbor && !visited.has(neighborKey)) {
+          visited.add(neighborKey);
+          stack.push(neighbor);
+        }
+      }
+    }
+
+    regions.push({
+      minRow,
+      maxRow,
+      minCol,
+      maxCol,
+      intensity: maxDiff
+    });
+  }
+
+  return regions;
+}
+
+async function detectImageDiffRegions(imageAUrl, imageBUrl) {
+  const [imageA, imageB] = await Promise.all([
+    loadImageFromUrl(imageAUrl),
+    loadImageFromUrl(imageBUrl)
+  ]);
+
+  const sampleWidth = Math.max(
+    1,
+    Math.min(imageA.width, imageB.width, DIFF_SAMPLE_MAX_DIMENSION)
+  );
+  const sampleHeight = Math.max(
+    1,
+    Math.round(
+      Math.min(imageA.height, imageB.height) *
+        (sampleWidth / Math.min(imageA.width, imageB.width))
+    )
+  );
+
+  const canvasA = document.createElement("canvas");
+  const canvasB = document.createElement("canvas");
+  canvasA.width = sampleWidth;
+  canvasA.height = sampleHeight;
+  canvasB.width = sampleWidth;
+  canvasB.height = sampleHeight;
+
+  const contextA = canvasA.getContext("2d", { willReadFrequently: true });
+  const contextB = canvasB.getContext("2d", { willReadFrequently: true });
+  if (!contextA || !contextB) {
+    throw new Error("Could not prepare the image comparison.");
+  }
+
+  contextA.drawImage(imageA, 0, 0, sampleWidth, sampleHeight);
+  contextB.drawImage(imageB, 0, 0, sampleWidth, sampleHeight);
+
+  const dataA = contextA.getImageData(0, 0, sampleWidth, sampleHeight).data;
+  const dataB = contextB.getImageData(0, 0, sampleWidth, sampleHeight).data;
+  const blockWidth = Math.max(1, Math.floor(sampleWidth / DIFF_GRID_SIZE));
+  const blockHeight = Math.max(1, Math.floor(sampleHeight / DIFF_GRID_SIZE));
+  const changedBlocks = [];
+
+  for (let row = 0; row < DIFF_GRID_SIZE; row += 1) {
+    for (let col = 0; col < DIFF_GRID_SIZE; col += 1) {
+      const x0 = col * blockWidth;
+      const y0 = row * blockHeight;
+      const x1 = col === DIFF_GRID_SIZE - 1 ? sampleWidth : Math.min(sampleWidth, x0 + blockWidth);
+      const y1 = row === DIFF_GRID_SIZE - 1 ? sampleHeight : Math.min(sampleHeight, y0 + blockHeight);
+      const diff = averageColorDifference(dataA, dataB, sampleWidth, x0, y0, x1, y1);
+
+      if (diff >= DIFF_BLOCK_THRESHOLD) {
+        changedBlocks.push({ row, col, diff });
+      }
+    }
+  }
+
+  const rawRegions = mergeAdjacentDiffBlocks(changedBlocks)
+    .sort((a, b) => b.intensity - a.intensity)
+    .slice(0, 8);
+
+  return rawRegions.map((region, index) => {
+    const x = (region.minCol / DIFF_GRID_SIZE) * 100;
+    const y = (region.minRow / DIFF_GRID_SIZE) * 100;
+    const width = ((region.maxCol - region.minCol + 1) / DIFF_GRID_SIZE) * 100;
+    const height = ((region.maxRow - region.minRow + 1) / DIFF_GRID_SIZE) * 100;
+
+    return {
+      id: `diff_${index + 1}`,
+      x: Number(x.toFixed(1)),
+      y: Number(y.toFixed(1)),
+      width: Number(width.toFixed(1)),
+      height: Number(height.toFixed(1)),
+      intensity: Number(region.intensity.toFixed(1))
+    };
+  });
 }
 
 async function canvasToFile(canvas, name, type, quality) {
@@ -159,22 +319,35 @@ async function compressImageIfNeeded(file) {
     return file;
   }
 
-  const outputType = "image/jpeg";
   const baseName = file.name.replace(/\.[^.]+$/, "");
-  let quality = 0.9;
+  const shouldPreferPng = file.type === "image/png";
+
+  if (shouldPreferPng) {
+    const pngFile = await canvasToFile(
+      canvas,
+      `${baseName || "upload"}.png`,
+      "image/png"
+    );
+
+    if (pngFile.size <= TARGET_IMAGE_BYTES || pngFile.size < file.size) {
+      return pngFile;
+    }
+  }
+
+  let quality = 0.92;
   let compressedFile = await canvasToFile(
     canvas,
     `${baseName || "upload"}.jpg`,
-    outputType,
+    "image/jpeg",
     quality
   );
 
-  while (compressedFile.size > TARGET_IMAGE_BYTES && quality > 0.45) {
-    quality -= 0.1;
+  while (compressedFile.size > TARGET_IMAGE_BYTES && quality > 0.55) {
+    quality -= 0.08;
     compressedFile = await canvasToFile(
       canvas,
       `${baseName || "upload"}.jpg`,
-      outputType,
+      "image/jpeg",
       quality
     );
   }
@@ -196,6 +369,7 @@ export default function PackagingQC() {
   const [history, setHistory] = useState([]);
   const [selectedHistory, setSelectedHistory] = useState(null);
   const [hoveredChange, setHoveredChange] = useState(null);
+  const [diffHints, setDiffHints] = useState([]);
 
   useEffect(() => {
     setHistory(readHistory().sort((a, b) => b.timestamp - a.timestamp));
@@ -218,6 +392,7 @@ export default function PackagingQC() {
     setResults(null);
     setError(null);
     setSelectedHistory(null);
+    setDiffHints([]);
   };
 
   const reset = () => {
@@ -231,6 +406,7 @@ export default function PackagingQC() {
     setUserName("");
     setHoveredChange(null);
     setSelectedHistory(null);
+    setDiffHints([]);
   };
 
   const runAnalysis = async () => {
@@ -257,6 +433,12 @@ export default function PackagingQC() {
     setResults(null);
 
     try {
+      const diffHints =
+        fileA.type.startsWith("image/") && fileB.type.startsWith("image/")
+          ? await detectImageDiffRegions(imageAUrl, imageBUrl)
+          : [];
+      setDiffHints(diffHints);
+
       const response = await fetch("/api/compare", {
         method: "POST",
         headers: {
@@ -272,7 +454,8 @@ export default function PackagingQC() {
             name: fileB.name,
             type: fileB.type,
             dataUrl: imageBUrl
-          }
+          },
+          diffHints
         })
       });
 
@@ -312,11 +495,13 @@ export default function PackagingQC() {
           fileBName: fileB.name,
           imageAUrl,
           imageBUrl,
+          diffHints,
           summary: parsed.summary,
           totalChanges: parsed.totalChanges,
-          changes: parsed.changes
+          changes: parsed.changes,
+          diffHints
         },
-        ...readHistory()
+      ...readHistory()
       ].sort((a, b) => b.timestamp - a.timestamp);
 
       writeHistory(nextHistory);
@@ -346,9 +531,11 @@ export default function PackagingQC() {
       ? {
           imageAUrl,
           imageBUrl,
+          diffHints: [],
           changes: results.changes,
           summary: results.summary,
           totalChanges: results.totalChanges,
+          diffHints,
           sku,
           fileAName: fileA?.name,
           fileBName: fileB?.name
@@ -546,6 +733,7 @@ export default function PackagingQC() {
                         slot === "A" ? displayData.imageAUrl : displayData.imageBUrl
                       }
                       changes={displayData.changes || []}
+                      diffHints={displayData.diffHints || []}
                       locationKey={slot === "A" ? "locationA" : "locationB"}
                       hoveredChange={hoveredChange}
                     />
@@ -682,7 +870,13 @@ export default function PackagingQC() {
   );
 }
 
-function AnnotatedImage({ imageUrl, changes, locationKey, hoveredChange }) {
+function AnnotatedImage({
+  imageUrl,
+  changes,
+  diffHints,
+  locationKey,
+  hoveredChange
+}) {
   const containerRef = useRef(null);
   const isPdf = imageUrl && imageUrl.startsWith("data:application/pdf");
 
@@ -705,6 +899,20 @@ function AnnotatedImage({ imageUrl, changes, locationKey, hoveredChange }) {
             viewBox="0 0 100 100"
             preserveAspectRatio="none"
           >
+            {diffHints.map((hint) => (
+              <rect
+                key={hint.id}
+                x={hint.x}
+                y={hint.y}
+                width={hint.width}
+                height={hint.height}
+                fill="rgba(24, 144, 255, 0.08)"
+                stroke="rgba(24, 144, 255, 0.85)"
+                strokeWidth={0.28}
+                strokeDasharray="1.4 0.9"
+                vectorEffect="non-scaling-stroke"
+              />
+            ))}
             {changes.map((change, index) => {
               const location = change[locationKey];
               if (!location) return null;
