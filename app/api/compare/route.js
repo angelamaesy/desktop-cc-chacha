@@ -103,6 +103,36 @@ Your job:
 
 ${RESPONSE_FORMAT}`;
 
+const BARCODE_COMPARISON_PROMPT = `You are doing a barcode-only packaging review.
+
+Your job:
+- Inspect both versions for any barcode differences.
+- Compare both the barcode graphic and the printed barcode digits underneath.
+- Report if the barcode number changed, if bars changed, if the barcode moved, resized, disappeared, or became less readable.
+- Treat every barcode difference as HIGH severity.
+- Use category TEXT if the digits changed, POSITION if it moved, MISSING_ADDED if one is missing, and COLOR if barcode print color/contrast changed.
+
+If no barcode difference is visible, return "No changes detected".
+
+${RESPONSE_FORMAT}`;
+
+const NUMERIC_LEGAL_COMPARISON_PROMPT = `You are doing a strict numbers-and-legal packaging review.
+
+Focus only on:
+- nutrition tables
+- weights, measures, dates, percentages, batch codes, serving sizes, calories, and all numbers
+- ingredients and allergen statements
+- legal copy, claims, warnings, certifications, symbols, and compliance text
+- Chinese characters and any non-Latin text inside those sections
+
+Rules:
+- Even a one-character or one-digit difference matters.
+- Treat legal, regulatory, barcode, nutrition, and numeric changes as HIGH severity.
+- Be conservative and report probable differences when the text is small but visibly changed.
+- Ignore purely decorative changes unless they affect meaning.
+
+${RESPONSE_FORMAT}`;
+
 function parseDataUrl(dataUrl) {
   const match = /^data:(.+);base64,(.+)$/.exec(dataUrl || "");
   if (!match) {
@@ -359,6 +389,64 @@ ${JSON.stringify(extractionB)}`
   return JSON.parse(text);
 }
 
+async function compareSpecializedExtractedText(extractionA, extractionB, prompt) {
+  const anthropicResponse = await fetch(ANTHROPIC_URL, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-api-key": process.env.ANTHROPIC_API_KEY,
+      "anthropic-version": "2023-06-01"
+    },
+    body: JSON.stringify({
+      model: "claude-sonnet-4-20250514",
+      max_tokens: 1400,
+      messages: [
+        {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text: `${prompt}
+
+Version A extracted blocks:
+${JSON.stringify(extractionA)}
+
+Version B extracted blocks:
+${JSON.stringify(extractionB)}`
+            }
+          ]
+        }
+      ]
+    })
+  });
+
+  const rawText = await anthropicResponse.text();
+  let data = null;
+
+  try {
+    data = rawText ? JSON.parse(rawText) : null;
+  } catch {
+    data = null;
+  }
+
+  if (!anthropicResponse.ok || data?.error) {
+    const message =
+      extractAnthropicError(data?.error) ||
+      rawText ||
+      "The specialized text comparison request failed.";
+    throw new Error(message);
+  }
+
+  const text = (data?.content || [])
+    .filter((block) => block.type === "text")
+    .map((block) => block.text)
+    .join("\n")
+    .replace(/```json|```/g, "")
+    .trim();
+
+  return JSON.parse(text);
+}
+
 function locationKey(location) {
   if (!location) return "none";
   return [location.x, location.y, location.width, location.height]
@@ -459,10 +547,28 @@ export async function POST(request) {
       callAnthropicSingleImage(parsedB, TEXT_EXTRACTION_PROMPT, "B", 2200)
     ]);
 
-    const extractedTextResult = await compareExtractedText(extractionA, extractionB);
+    const [extractedTextResult, barcodeResult, numericLegalResult] = await Promise.all([
+      compareExtractedText(extractionA, extractionB),
+      compareSpecializedExtractedText(
+        extractionA,
+        extractionB,
+        BARCODE_COMPARISON_PROMPT
+      ),
+      compareSpecializedExtractedText(
+        extractionA,
+        extractionB,
+        NUMERIC_LEGAL_COMPARISON_PROMPT
+      )
+    ]);
 
     return Response.json(
-      mergeResults(generalResult, textResult, extractedTextResult)
+      mergeResults(
+        generalResult,
+        textResult,
+        extractedTextResult,
+        barcodeResult,
+        numericLegalResult
+      )
     );
   } catch (error) {
     return Response.json(
