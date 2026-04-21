@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 
 const HISTORY_KEY = "chacha:qc-history";
+const MAX_TOTAL_UPLOAD_BYTES = 3 * 1024 * 1024;
 
 function readHistory() {
   if (typeof window === "undefined") return [];
@@ -49,6 +50,24 @@ function severityColor(severity) {
   if (severity === "HIGH") return "#DC2626";
   if (severity === "MEDIUM") return "#EA580C";
   return "#CA8A04";
+}
+
+function formatFileSize(bytes) {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function messageFromApiFailure(responseText, fallbackMessage) {
+  const lowered = responseText.toLowerCase();
+
+  if (
+    lowered.includes("request entity too large") ||
+    lowered.includes("payload too large") ||
+    lowered.includes("body exceeded")
+  ) {
+    return "These two files are too large for the current web app upload limit. Please export smaller PNG/JPG files and try again.";
+  }
+
+  return fallbackMessage;
 }
 
 function normalizeResult(result) {
@@ -135,6 +154,14 @@ export default function PackagingQC() {
       return;
     }
 
+    const totalUploadBytes = fileA.size + fileB.size;
+    if (totalUploadBytes > MAX_TOTAL_UPLOAD_BYTES) {
+      setError(
+        `These files are too large for the current version of the site (${formatFileSize(totalUploadBytes)} total). Please try smaller PNG or JPG exports.`
+      );
+      return;
+    }
+
     setAnalyzing(true);
     setError(null);
     setResults(null);
@@ -159,10 +186,26 @@ export default function PackagingQC() {
         })
       });
 
-      const payload = await response.json();
+      const responseText = await response.text();
+      let payload = null;
+
+      try {
+        payload = responseText ? JSON.parse(responseText) : null;
+      } catch {
+        payload = null;
+      }
 
       if (!response.ok) {
-        throw new Error(payload?.error || "Comparison failed.");
+        throw new Error(
+          messageFromApiFailure(
+            responseText,
+            payload?.error || "Comparison failed."
+          )
+        );
+      }
+
+      if (!payload) {
+        throw new Error("The server returned an unreadable response.");
       }
 
       const parsed = normalizeResult(payload);
