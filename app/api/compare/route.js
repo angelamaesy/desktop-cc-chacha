@@ -133,6 +133,23 @@ Rules:
 
 ${RESPONSE_FORMAT}`;
 
+const CROP_COMPARISON_PROMPT = `You are reviewing a zoomed-in crop from two versions of packaging artwork.
+
+This crop comes from a machine-detected changed zone, so inspect it very carefully.
+
+Focus on:
+- tiny text changes
+- barcode details
+- icon changes
+- color shifts
+- fine layout movement
+- small symbols, punctuation, and single-character differences
+
+Only report differences visible inside this crop.
+Treat meaningful text, barcode, legal, and numeric changes as HIGH severity.
+
+${RESPONSE_FORMAT}`;
+
 function parseDataUrl(dataUrl) {
   const match = /^data:(.+);base64,(.+)$/.exec(dataUrl || "");
   if (!match) {
@@ -189,6 +206,14 @@ function formatDiffHints(diffHints) {
 
   return `Machine diff hints from a direct image comparison found likely changed zones. Inspect these carefully in both versions, but also check the whole pack:
 ${lines.join("\n")}`;
+}
+
+function formatCropHint(cropHint, index) {
+  if (!cropHint?.location) return "";
+  const { x, y, width, height } = cropHint.location;
+  const x2 = Math.min(100, Number(x) + Number(width));
+  const y2 = Math.min(100, Number(y) + Number(height));
+  return `Zoomed crop ${index + 1} from the full pack covers approx. x ${x}-${x2}, y ${y}-${y2}.`;
 }
 
 function createComparisonContent(parsedA, parsedB, prompt, diffHintsText) {
@@ -513,7 +538,7 @@ export async function POST(request) {
 
   try {
     const body = await request.json();
-    const { versionA, versionB, diffHints } = body ?? {};
+    const { versionA, versionB, diffHints, cropHints } = body ?? {};
 
     if (!versionA?.dataUrl || !versionB?.dataUrl) {
       return Response.json(
@@ -547,7 +572,7 @@ export async function POST(request) {
       callAnthropicSingleImage(parsedB, TEXT_EXTRACTION_PROMPT, "B", 2200)
     ]);
 
-    const [extractedTextResult, barcodeResult, numericLegalResult] = await Promise.all([
+    const [extractedTextResult, barcodeResult, numericLegalResult, cropResults] = await Promise.all([
       compareExtractedText(extractionA, extractionB),
       compareSpecializedExtractedText(
         extractionA,
@@ -558,6 +583,22 @@ export async function POST(request) {
         extractionA,
         extractionB,
         NUMERIC_LEGAL_COMPARISON_PROMPT
+      ),
+      Promise.all(
+        (Array.isArray(cropHints) ? cropHints : []).slice(0, 4).map((cropHint, index) => {
+          const parsedCropA = parseDataUrl(cropHint.versionADataUrl);
+          const parsedCropB = parseDataUrl(cropHint.versionBDataUrl);
+          validateMediaType(parsedCropA.mediaType);
+          validateMediaType(parsedCropB.mediaType);
+
+          return callAnthropicComparison(
+            parsedCropA,
+            parsedCropB,
+            CROP_COMPARISON_PROMPT,
+            formatCropHint(cropHint, index),
+            1200
+          );
+        })
       )
     ]);
 
@@ -567,7 +608,8 @@ export async function POST(request) {
         textResult,
         extractedTextResult,
         barcodeResult,
-        numericLegalResult
+        numericLegalResult,
+        ...cropResults
       )
     );
   } catch (error) {

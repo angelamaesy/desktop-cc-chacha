@@ -19,6 +19,9 @@ const TARGET_IMAGE_BYTES = 1.4 * 1024 * 1024;
 const DIFF_SAMPLE_MAX_DIMENSION = 900;
 const DIFF_GRID_SIZE = 24;
 const DIFF_BLOCK_THRESHOLD = 28;
+const MAX_CROP_HINTS = 4;
+const CROP_PADDING_RATIO = 0.08;
+const MAX_CROP_DIMENSION = 900;
 
 function readHistory() {
   if (typeof window === "undefined") return [];
@@ -280,6 +283,76 @@ async function detectImageDiffRegions(imageAUrl, imageBUrl) {
   });
 }
 
+function clamp(value, min, max) {
+  return Math.min(max, Math.max(min, value));
+}
+
+async function canvasToDataUrl(canvas, type = "image/jpeg", quality = 0.92) {
+  const blob = await new Promise((resolve) => {
+    canvas.toBlob(resolve, type, quality);
+  });
+
+  if (!blob) {
+    throw new Error("Could not prepare the crop preview.");
+  }
+
+  return await fileToDataUrl(new File([blob], "crop.jpg", { type }));
+}
+
+async function createCropPairHints(imageAUrl, imageBUrl, diffHints) {
+  if (!Array.isArray(diffHints) || diffHints.length === 0) {
+    return [];
+  }
+
+  const [imageA, imageB] = await Promise.all([
+    loadImageFromUrl(imageAUrl),
+    loadImageFromUrl(imageBUrl)
+  ]);
+
+  const cropTargets = diffHints.slice(0, MAX_CROP_HINTS);
+
+  return await Promise.all(
+    cropTargets.map(async (hint, index) => {
+      const cropX = clamp(hint.x - CROP_PADDING_RATIO * 100, 0, 100);
+      const cropY = clamp(hint.y - CROP_PADDING_RATIO * 100, 0, 100);
+      const cropWidth = clamp(hint.width + CROP_PADDING_RATIO * 200, 4, 100 - cropX);
+      const cropHeight = clamp(hint.height + CROP_PADDING_RATIO * 200, 4, 100 - cropY);
+
+      const cropImage = async (image) => {
+        const sx = Math.round((cropX / 100) * image.width);
+        const sy = Math.round((cropY / 100) * image.height);
+        const sw = Math.max(1, Math.round((cropWidth / 100) * image.width));
+        const sh = Math.max(1, Math.round((cropHeight / 100) * image.height));
+        const { width, height } = scaledDimensions(sw, sh, MAX_CROP_DIMENSION);
+
+        const canvas = document.createElement("canvas");
+        canvas.width = width;
+        canvas.height = height;
+        const context = canvas.getContext("2d");
+        if (!context) {
+          throw new Error("Could not prepare the crop comparison.");
+        }
+
+        context.drawImage(image, sx, sy, sw, sh, 0, 0, width, height);
+        return await canvasToDataUrl(canvas);
+      };
+
+      return {
+        id: hint.id || `crop_${index + 1}`,
+        intensity: hint.intensity,
+        location: {
+          x: Number(cropX.toFixed(1)),
+          y: Number(cropY.toFixed(1)),
+          width: Number(cropWidth.toFixed(1)),
+          height: Number(cropHeight.toFixed(1))
+        },
+        versionADataUrl: await cropImage(imageA),
+        versionBDataUrl: await cropImage(imageB)
+      };
+    })
+  );
+}
+
 async function canvasToFile(canvas, name, type, quality) {
   const blob = await new Promise((resolve) => {
     canvas.toBlob(resolve, type, quality);
@@ -437,6 +510,10 @@ export default function PackagingQC() {
         fileA.type.startsWith("image/") && fileB.type.startsWith("image/")
           ? await detectImageDiffRegions(imageAUrl, imageBUrl)
           : [];
+      const cropHints =
+        fileA.type.startsWith("image/") && fileB.type.startsWith("image/")
+          ? await createCropPairHints(imageAUrl, imageBUrl, diffHints)
+          : [];
       setDiffHints(diffHints);
 
       const response = await fetch("/api/compare", {
@@ -455,7 +532,8 @@ export default function PackagingQC() {
             type: fileB.type,
             dataUrl: imageBUrl
           },
-          diffHints
+          diffHints,
+          cropHints
         })
       });
 
