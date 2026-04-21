@@ -17,8 +17,8 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata = {
-  title: "chacha",
-  description: "Packaging comparison and quality control workspace"
+  title: "25s ChaCha Spot the Difference",
+  description: "25s packaging comparison and quality control workspace"
 };
 
 export default function RootLayout({ children }) {

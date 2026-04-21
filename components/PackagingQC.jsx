@@ -226,10 +226,8 @@ export default function PackagingQC() {
     <div className="qc-shell">
       <header className="qc-header">
         <div>
-          <div className="qc-kicker">CHACHA · QUALITY CONTROL</div>
-          <div className="qc-title">
-            Packaging Diff<span className="qc-title-dot">.</span>
-          </div>
+          <div className="qc-kicker">25S</div>
+          <div className="qc-title">ChaCha Spot the Difference</div>
         </div>
         <div className="qc-tabs">
           <button
