@@ -576,10 +576,9 @@ export default function PackagingQC() {
           diffHints,
           summary: parsed.summary,
           totalChanges: parsed.totalChanges,
-          changes: parsed.changes,
-          diffHints
+          changes: parsed.changes
         },
-      ...readHistory()
+        ...readHistory()
       ].sort((a, b) => b.timestamp - a.timestamp);
 
       writeHistory(nextHistory);
@@ -609,7 +608,6 @@ export default function PackagingQC() {
       ? {
           imageAUrl,
           imageBUrl,
-          diffHints: [],
           changes: results.changes,
           summary: results.summary,
           totalChanges: results.totalChanges,
@@ -818,28 +816,31 @@ export default function PackagingQC() {
                   </div>
                 ))}
               </div>
+            </div>
 
-              <div>
-                <div className="qc-label qc-label-spaced">CHANGES DETECTED</div>
-                <div className="qc-changes-panel">
-                  {(displayData.changes || []).length === 0 ? (
-                    <div className="qc-clear-card">
-                      <CheckCircle2 size={34} />
-                      <div className="qc-clear-title">All clear</div>
-                      <div className="qc-clear-copy">
-                        No differences detected between the two versions.
-                      </div>
+            <div className="qc-differences-section">
+              <div className="qc-label qc-label-spaced">NUMBERED DIFFERENCES</div>
+              <div className="qc-changes-panel">
+                {(displayData.changes || []).length === 0 ? (
+                  <div className="qc-clear-card">
+                    <CheckCircle2 size={34} />
+                    <div className="qc-clear-title">All clear</div>
+                    <div className="qc-clear-copy">
+                      No differences detected between the two versions.
                     </div>
-                  ) : (
-                    (displayData.changes || []).map((change, index) => (
-                      <div
-                        key={`${change.category}-${index}`}
-                        className={`qc-change-card ${
-                          hoveredChange === index ? "active" : ""
-                        }`}
-                        onMouseEnter={() => setHoveredChange(index)}
-                        onMouseLeave={() => setHoveredChange(null)}
-                      >
+                  </div>
+                ) : (
+                  (displayData.changes || []).map((change, index) => (
+                    <div
+                      key={`${change.category}-${index}`}
+                      className={`qc-change-card ${
+                        hoveredChange === index ? "active" : ""
+                      }`}
+                      onMouseEnter={() => setHoveredChange(index)}
+                      onMouseLeave={() => setHoveredChange(null)}
+                    >
+                      <div className="qc-change-number">#{index + 1}</div>
+                      <div className="qc-change-card-body">
                         <div className="qc-change-card-top">
                           <span
                             className="qc-severity-chip"
@@ -850,7 +851,7 @@ export default function PackagingQC() {
                             {change.severity}
                           </span>
                           <span className="qc-chip-copy">
-                            {categoryLabel(change.category)} · #{index + 1}
+                            {categoryLabel(change.category)}
                           </span>
                         </div>
                         <div className="qc-change-description">
@@ -863,9 +864,9 @@ export default function PackagingQC() {
                           </div>
                         )}
                       </div>
-                    ))
-                  )}
-                </div>
+                    </div>
+                  ))
+                )}
               </div>
             </div>
           </>

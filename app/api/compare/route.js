@@ -133,6 +133,25 @@ Rules:
 
 ${RESPONSE_FORMAT}`;
 
+const COLOR_COMPARISON_PROMPT = `You are doing a color-only packaging review.
+
+Focus only on color and print appearance differences:
+- hue shifts
+- saturation shifts
+- brightness or darkness changes
+- contrast changes
+- background color changes
+- color separation or print-plate style differences
+- areas where one version has more or less ink, tint, or color density
+
+Rules:
+- Ignore text wording changes unless the ink color itself changed.
+- Report subtle but visible color differences.
+- Use category COLOR unless a color change clearly causes a missing/added effect.
+- Treat color changes that affect compliance marks, warnings, barcodes, or key branding as HIGH severity.
+
+${RESPONSE_FORMAT}`;
+
 const CROP_COMPARISON_PROMPT = `You are reviewing a zoomed-in crop from two versions of packaging artwork.
 
 This crop comes from a machine-detected changed zone, so inspect it very carefully.
@@ -553,7 +572,7 @@ export async function POST(request) {
     validateMediaType(parsedB.mediaType);
     const diffHintsText = formatDiffHints(diffHints);
 
-    const [generalResult, textResult, extractionA, extractionB] = await Promise.all([
+    const [generalResult, textResult, colorResult, extractionA, extractionB] = await Promise.all([
       callAnthropicComparison(
         parsedA,
         parsedB,
@@ -567,6 +586,13 @@ export async function POST(request) {
         TEXT_COMPARISON_PROMPT,
         diffHintsText,
         1800
+      ),
+      callAnthropicComparison(
+        parsedA,
+        parsedB,
+        COLOR_COMPARISON_PROMPT,
+        diffHintsText,
+        1400
       ),
       callAnthropicSingleImage(parsedA, TEXT_EXTRACTION_PROMPT, "A", 2200),
       callAnthropicSingleImage(parsedB, TEXT_EXTRACTION_PROMPT, "B", 2200)
@@ -606,6 +632,7 @@ export async function POST(request) {
       mergeResults(
         generalResult,
         textResult,
+        colorResult,
         extractedTextResult,
         barcodeResult,
         numericLegalResult,

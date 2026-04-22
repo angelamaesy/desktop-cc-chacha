@@ -190,7 +190,7 @@ img {
 }
 
 .qc-results-grid {
-  grid-template-columns: minmax(0, 1fr) 360px;
+  grid-template-columns: 1fr;
   gap: 24px;
 }
 
@@ -408,28 +408,50 @@ img {
 }
 
 .qc-changes-panel {
-  max-height: calc(100vh - 240px);
-  overflow-y: auto;
-  padding-right: 4px;
+  display: grid;
+  gap: 10px;
+}
+
+.qc-differences-section {
+  margin-top: 10px;
 }
 
 .qc-change-card {
-  margin-bottom: 8px;
   padding: 14px;
   border: 1px solid var(--border);
   background: white;
   cursor: pointer;
   transition: all 0.15s ease;
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
 }
 
 .qc-change-card:hover {
-  transform: translateX(2px);
+  transform: translateY(-1px);
   background: var(--surface-muted);
 }
 
 .qc-change-card.active {
   background: var(--border);
   color: var(--bg);
+}
+
+.qc-change-number {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 56px;
+  border: 1px solid currentColor;
+  font-family: var(--font-display);
+  font-size: 26px;
+  font-weight: 800;
+  line-height: 1;
+}
+
+.qc-change-card-body {
+  min-width: 0;
 }
 
 .qc-change-card-top {
@@ -566,6 +588,15 @@ img {
   .qc-upload-grid,
   .qc-images-grid {
     grid-template-columns: 1fr;
+  }
+
+  .qc-change-card {
+    grid-template-columns: 1fr;
+  }
+
+  .qc-change-number {
+    width: 64px;
+    min-height: 48px;
   }
 
   .qc-main,
